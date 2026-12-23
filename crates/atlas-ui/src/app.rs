@@ -1830,6 +1830,7 @@ impl App {
             // Miller cascades hold their own listings; without this they'd show
             // pre-operation contents until the next manual re-init.
             self.refresh_miller_columns(tab_id);
+            self.refresh_tree_folders(tab_id);
         }
     }
 

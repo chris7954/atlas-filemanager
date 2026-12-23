@@ -165,13 +165,7 @@ impl App {
                 Action::ToggleHidden => {
                     self.state.settings.show_hidden = !self.state.settings.show_hidden;
                     atlas_core::util::config::save_settings(&self.state.settings);
-                    let tab_id = self.state.focused_tile;
-                    if let Some(tab_data) = self.tab_data_for(tab_id) {
-                        let loc = tab_data.location.clone();
-                        let col = tab_data.sort_col.clone();
-                        let dir = tab_data.sort_dir.clone();
-                        self.dispatch_list(tab_id, loc, col, dir);
-                    }
+                    self.refresh_tabs(self.state.all_pane_tile_ids());
                 }
                 Action::ToggleInspector => {
                     // One window-level panel that follows the focused pane; the
@@ -695,14 +689,7 @@ impl App {
                     self.command_shortcut_capture = None;
                     self.palette_host = None;
                 }
-                Action::Refresh(tab_id) => {
-                    if let Some(tab_data) = self.tab_data_for(tab_id) {
-                        let loc = tab_data.location.clone();
-                        let col = tab_data.sort_col.clone();
-                        let dir = tab_data.sort_dir.clone();
-                        self.dispatch_list(tab_id, loc, col, dir);
-                    }
-                }
+                Action::Refresh(tab_id) => self.refresh_tabs(vec![tab_id]),
                 Action::Select {
                     tile,
                     idx,

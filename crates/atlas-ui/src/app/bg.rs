@@ -1217,6 +1217,24 @@ impl App {
                     self.mutate_tab(tab, |ts| {
                         ts.tree.children.insert(path, entries.into());
                     });
+                    // A new or renamed item in this folder is only listed now.
+                    let is_tree = self.tab_data_for(tab).is_some_and(|pane| {
+                        pane.view_mode == atlas_model::settings::ViewMode::Tree
+                    });
+                    if let Some((_, pending)) = self
+                        .pending_select
+                        .as_ref()
+                        .filter(|(pane, _)| is_tree && *pane == tab)
+                    {
+                        if let Some(ts) = self.state.tab_states.get_mut(&tab) {
+                            let rows = ts.selection_paths(true);
+                            if let Some(idx) = rows.iter().position(|path| path == pending) {
+                                ts.selection.select(idx, &[idx], false, false);
+                                ts.selection.scroll_to_selected = true;
+                                self.pending_select = None;
+                            }
+                        }
+                    }
                     info.notify_panes.push(tab);
                 }
                 BgResult::DirListError { tab, op_id, error } => {

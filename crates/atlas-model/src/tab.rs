@@ -1223,6 +1223,24 @@ impl TabState {
         self.visible_tree_rows_snapshot()
     }
 
+    /// Start a refresh of the Tree view: returns the open folders to list again
+    /// and forgets the listings of closed ones, so reopening them reads the disk.
+    /// Open folders keep their rows until the new listing arrives.
+    pub fn begin_tree_refresh(&mut self) -> Vec<std::path::PathBuf> {
+        if self.tree.expanded.is_empty() {
+            self.tree.children.clear();
+            return Vec::new();
+        }
+        let open: Vec<_> = self
+            .visible_tree_rows_snapshot()
+            .into_iter()
+            .filter(|(_, _, is_expanded, _)| *is_expanded)
+            .map(|(entry, ..)| entry.path())
+            .collect();
+        self.tree.children.retain(|path, _| open.contains(path));
+        open
+    }
+
     /// Read-only projection for selection/preview queries between render passes.
     /// Recompute only when the cached root filter no longer describes this state.
     pub fn visible_tree_rows_snapshot(&self) -> Vec<(&FileEntry, usize, bool, bool)> {
@@ -1935,6 +1953,53 @@ mod tests {
         assert!(tree.is_expanded(&path));
         tree.toggle_expand(&path);
         assert!(!tree.is_expanded(&path));
+    }
+
+    fn child(parent: &FileEntry, name: &str, kind: FileKind) -> FileEntry {
+        FileEntry::from(crate::file_entry::FileEntryData {
+            name: name.into(),
+            path: parent.path().join(name),
+            kind,
+            size: None,
+            modified: None,
+            _is_hidden: false,
+            _is_symlink: false,
+            archive_root: None,
+            recycle_info: None,
+        })
+    }
+
+    #[test]
+    fn tree_refresh_relists_open_folders_and_forgets_closed_ones() {
+        let mut ts = TabState::default();
+        let open = entry("open", FileKind::Dir);
+        let closed = entry("closed", FileKind::Dir);
+        let nested = child(&open, "nested", FileKind::Dir);
+        let hidden_below_closed = child(&closed, "nested", FileKind::Dir);
+        ts.set_entries(vec![open.clone(), closed.clone()].into());
+        for (folder, children) in [
+            (&open, vec![nested.clone()]),
+            (&nested, vec![child(&nested, "deep.txt", FileKind::File)]),
+            (&closed, vec![hidden_below_closed.clone()]),
+            (
+                &hidden_below_closed,
+                vec![child(&hidden_below_closed, "deep.txt", FileKind::File)],
+            ),
+        ] {
+            ts.tree.children.insert(folder.path(), children.into());
+        }
+        for folder in [&open, &nested, &hidden_below_closed] {
+            ts.tree.expanded.insert(folder.path());
+        }
+        let rows = ts.visible_tree_rows().len();
+
+        let mut folders = ts.begin_tree_refresh();
+        folders.sort();
+        assert_eq!(folders, [open.path(), nested.path()]);
+        // Nothing flickers while the new listings load.
+        assert_eq!(ts.visible_tree_rows().len(), rows);
+        assert!(!ts.tree.children.contains_key(&closed.path()));
+        assert!(!ts.tree.children.contains_key(&hidden_below_closed.path()));
     }
 
     #[test]

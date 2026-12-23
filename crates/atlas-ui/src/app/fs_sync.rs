@@ -988,6 +988,21 @@ impl App {
         }
     }
 
+    /// Re-list the open folders of a Tree view, which keep their own listings.
+    pub(crate) fn refresh_tree_folders(&mut self, tile: TileId) {
+        let folders = self
+            .state
+            .tab_states
+            .get_mut(&tile)
+            .map(atlas_model::tab::TabState::begin_tree_refresh)
+            .unwrap_or_default();
+        for folder in folders {
+            // A listing already on its way may predate the change being shown.
+            self.tree_loading.remove(&(tile, folder.clone()));
+            self.spawn_list_tree(tile, folder);
+        }
+    }
+
     /// List a directory inside an archive file in the background.
     pub(crate) fn spawn_list_archive(
         &mut self,
