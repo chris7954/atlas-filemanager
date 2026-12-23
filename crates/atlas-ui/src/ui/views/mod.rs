@@ -277,7 +277,7 @@ pub(super) type EntryTooltip = (
 pub(super) fn hover_tooltip_overlay(
     scope: &'static str,
     pane_id: TabId,
-    target: usize,
+    target: impl std::fmt::Display,
     data: EntryTooltip,
 ) -> gpui::AnyElement {
     let (name, path, is_dir, size, modified) = data;
