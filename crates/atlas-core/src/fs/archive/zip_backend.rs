@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::common::{build_synthetic_ancestors, ensure_parent_dir, path_to_dir_key};
 use super::{make_entry, ArchiveProvider};
@@ -16,6 +16,58 @@ pub struct ZipProvider {
     path: PathBuf,
     /// `inner_dir` (with trailing '/') → direct children entries
     index: HashMap<String, Vec<FileEntry>>,
+    /// Listed inner path of each file → its position in the archive. The stored
+    /// name can differ from the listed one, so files are not looked up by name.
+    positions: HashMap<String, usize>,
+}
+
+/// Name of a zip entry. Archives without the UTF-8 flag do not say how their
+/// names are encoded: macOS and many scripts write UTF-8, Windows tools the
+/// system's OEM code page. `fallback` is the name read as code page 437.
+fn decode_name(raw: &[u8], fallback: &str) -> String {
+    if let Ok(name) = std::str::from_utf8(raw) {
+        return name.to_owned();
+    }
+    #[cfg(windows)]
+    if let Some(name) = decode_code_page(raw, windows::Win32::Globalization::CP_OEMCP) {
+        return name;
+    }
+    fallback.to_owned()
+}
+
+/// Decode `raw` with a Windows code page; `None` if it is not valid text in it.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn decode_code_page(raw: &[u8], code_page: u32) -> Option<String> {
+    use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
+    // UTF-16 never needs more units than the encoded name has bytes.
+    let mut wide = vec![0u16; raw.len()];
+    // SAFETY: both buffers are valid slices for the duration of the call.
+    let len = unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, raw, Some(&mut wide)) };
+    let len = usize::try_from(len).ok().filter(|&len| len > 0)?;
+    String::from_utf16(&wide[..len]).ok()
+}
+
+/// `name` as a path, or `None` if it would leave the archive (`../`, absolute).
+fn enclosed_path(name: &str) -> Option<PathBuf> {
+    if name.contains('\0') {
+        return None;
+    }
+    let path = PathBuf::from(name);
+    let mut depth = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => return None,
+            Component::ParentDir => depth = depth.checked_sub(1)?,
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+        }
+    }
+    Some(path)
+}
+
+fn position_key(inner: &Path) -> String {
+    inner.to_string_lossy().replace('\\', "/")
 }
 
 impl ZipProvider {
@@ -24,15 +76,16 @@ impl ZipProvider {
         let mut zip = zip::ZipArchive::new(file)?;
         let mut index: HashMap<String, Vec<FileEntry>> = HashMap::new();
 
+        let mut positions = HashMap::new();
+
         // Seed the root so `list("")` works even for empty archives.
         index.entry(String::new()).or_default();
 
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
-            // enclosed_name() rejects zip-slip paths (../, absolute, etc.).
-            let mut inner = match entry.enclosed_name() {
-                Some(n) => n.to_path_buf(),
-                None => continue,
+            let raw_name = decode_name(entry.name_raw(), entry.name());
+            let Some(mut inner) = enclosed_path(&raw_name) else {
+                continue;
             };
             let s = inner.to_string_lossy();
             if s.ends_with('/') || s.ends_with('\\') {
@@ -43,7 +96,6 @@ impl ZipProvider {
                 }
                 inner = PathBuf::from(s);
             }
-            let raw_name = entry.name();
             // Skip __MACOSX cruft and other meta entries.
             if raw_name.starts_with("__MACOSX/") || raw_name.ends_with(".DS_Store") {
                 continue;
@@ -58,6 +110,9 @@ impl ZipProvider {
                 continue;
             }
 
+            if !is_dir {
+                positions.insert(position_key(&inner), i);
+            }
             let parent_key = inner.parent().map(path_to_dir_key).unwrap_or_default();
             build_synthetic_ancestors(path, &inner, &mut index);
 
@@ -68,7 +123,16 @@ impl ZipProvider {
         Ok(Self {
             path: path.to_path_buf(),
             index,
+            positions,
         })
+    }
+
+    fn position(&self, inner_path: &Path) -> anyhow::Result<usize> {
+        let key = position_key(inner_path);
+        self.positions
+            .get(&key)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("entry not found: {key}"))
     }
 }
 
@@ -79,20 +143,20 @@ impl ArchiveProvider for ZipProvider {
     }
 
     fn read_bytes(&self, inner_path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
-        let name = inner_path.to_string_lossy().replace('\\', "/");
+        let position = self.position(inner_path)?;
         let file = std::fs::File::open(&self.path)?;
         let mut zip = zip::ZipArchive::new(file)?;
-        let mut entry = zip.by_name(&name)?;
+        let mut entry = zip.by_index(position)?;
         let mut buf = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut buf)?;
         Ok(Box::new(Cursor::new(buf)))
     }
 
     fn extract_to(&self, inner_path: &Path, dest: &Path) -> anyhow::Result<()> {
-        let name = inner_path.to_string_lossy().replace('\\', "/");
+        let position = self.position(inner_path)?;
         let file = std::fs::File::open(&self.path)?;
         let mut zip = zip::ZipArchive::new(file)?;
-        let mut entry = zip.by_name(&name)?;
+        let mut entry = zip.by_index(position)?;
         ensure_parent_dir(dest)?;
         let mut out = std::fs::File::create(dest)?;
         std::io::copy(&mut entry, &mut out)?;
@@ -207,5 +271,67 @@ mod tests {
             deep_names.contains(&"c.txt"),
             "deep missing c.txt: {deep_names:?}"
         );
+    }
+
+    /// Zip whose entry names are stored as raw bytes without the UTF-8 flag, the
+    /// way older Windows tools and macOS write them.
+    fn make_raw_named_zip(entries: &[(&[u8], &str)]) -> tempfile::NamedTempFile {
+        let placeholders: Vec<String> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (raw, _))| format!("{}{i}", "~".repeat(raw.len() - 1)))
+            .collect();
+        let tmp = make_test_zip(
+            &placeholders
+                .iter()
+                .zip(entries)
+                .map(|(name, (_, data))| (name.as_str(), Some(*data)))
+                .collect::<Vec<_>>(),
+        );
+        let mut bytes = std::fs::read(tmp.path()).unwrap();
+        for (placeholder, (raw, _)) in placeholders.iter().zip(entries) {
+            for at in 0..=bytes.len() - raw.len() {
+                if &bytes[at..at + raw.len()] == placeholder.as_bytes() {
+                    bytes[at..at + raw.len()].copy_from_slice(raw);
+                }
+            }
+        }
+        std::fs::write(tmp.path(), bytes).unwrap();
+        tmp
+    }
+
+    fn read_string(prov: &ZipProvider, inner: &Path) -> String {
+        let mut text = String::new();
+        prov.read_bytes(inner)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    #[test]
+    fn utf8_names_without_the_utf8_flag_are_listed_and_read() {
+        let tmp = make_raw_named_zip(&[("문서/보고서.txt".as_bytes(), "hello")]);
+        let prov = ZipProvider::new(tmp.path()).unwrap();
+        assert_eq!(prov.list(Path::new("")).unwrap()[0].name, "문서");
+        let files = prov.list(Path::new("문서")).unwrap();
+        assert_eq!(files[0].name, "보고서.txt");
+        assert_eq!(read_string(&prov, &files[0].path()), "hello");
+    }
+
+    #[test]
+    fn undecodable_names_stay_readable() {
+        let tmp = make_raw_named_zip(&[(&[0xb9, 0xae, 0xff, b'.', b't'], "hello")]);
+        let prov = ZipProvider::new(tmp.path()).unwrap();
+        let files = prov.list(Path::new("")).unwrap();
+        assert_eq!(read_string(&prov, &files[0].path()), "hello");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_names_decode_with_the_given_code_page() {
+        let raw = [0xb9, 0xae, 0xbc, 0xad, b'.', b't', b'x', b't'];
+        assert_eq!(decode_code_page(&raw, 949).as_deref(), Some("문서.txt"));
+        assert_eq!(decode_code_page(&[0xb9], 949), None);
     }
 }
