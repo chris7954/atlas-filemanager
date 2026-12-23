@@ -148,6 +148,15 @@ pub(crate) fn rename_target_error(from: &std::path::Path, to: &std::path::Path) 
     None
 }
 
+/// First problem that makes a set of renames unsafe. Names may move onto each
+/// other's old names, but never onto an entry outside the set.
+fn batch_target_error(pairs: &[(PathBuf, PathBuf)]) -> Option<String> {
+    pairs
+        .iter()
+        .filter(|(from, to)| from != to && !pairs.iter().any(|(other, _)| same_path(other, to)))
+        .find_map(|(from, to)| rename_target_error(from, to))
+}
+
 /// Ordered rename steps for a batch. Names may chain or swap (`1→2, 2→3`), so any
 /// file whose target is another batch member's current name first parks under a
 /// temporary name; everything else renames directly; parked files finish last.
@@ -353,7 +362,7 @@ fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod batch_plan_tests {
-    use super::plan_batch_renames;
+    use super::{batch_target_error, plan_batch_renames};
     use std::path::PathBuf;
 
     fn p(name: &str) -> PathBuf {
@@ -377,48 +386,84 @@ mod batch_plan_tests {
         let steps = plan_batch_renames(&[(p("a.png"), p("b.png")), (p("c.png"), p("c.png"))]);
         assert_eq!(steps, vec![(p("a.png"), p("b.png"))]);
     }
+
+    fn reversed(pairs: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+        pairs.iter().map(|(a, b)| (b.clone(), a.clone())).collect()
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn undoing_a_batch_never_replaces_a_file() {
+        let root = std::env::temp_dir().join(format!("atlas-batch-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = |name: &str| root.join(name);
+        std::fs::write(file("01.txt"), "first").unwrap();
+        std::fs::write(file("02.txt"), "second").unwrap();
+        let run = |pairs: &[(PathBuf, PathBuf)]| {
+            assert_eq!(batch_target_error(pairs), None);
+            for (from, to) in plan_batch_renames(pairs) {
+                std::fs::rename(from, to).unwrap();
+            }
+        };
+        let pairs = [
+            (file("01.txt"), file("02.txt")),
+            (file("02.txt"), file("03.txt")),
+        ];
+        run(&pairs);
+        assert_eq!(std::fs::read_to_string(file("02.txt")).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(file("03.txt")).unwrap(), "second");
+
+        run(&reversed(&pairs));
+        assert_eq!(std::fs::read_to_string(file("01.txt")).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(file("02.txt")).unwrap(), "second");
+
+        // The old name was taken again after the rename: undo must refuse.
+        run(&pairs);
+        std::fs::write(file("01.txt"), "new file").unwrap();
+        assert!(batch_target_error(&reversed(&pairs)).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 impl App {
-    /// Rename many files in one ordered task (see [`plan_batch_renames`]); each step
-    /// reports like a normal rename so the listing refreshes as before.
+    /// Rename many files in one ordered task (see [`plan_batch_renames`]). The
+    /// whole batch is a single undo step.
     pub(crate) fn rename_batch(&mut self, pairs: Vec<(PathBuf, PathBuf)>) {
-        if !self.allow_edition_action(atlas_model::edition::Feature::BatchRename, pairs.len()) {
-            return;
+        if self.allow_edition_action(atlas_model::edition::Feature::BatchRename, pairs.len()) {
+            self.rename_recorded(pairs);
         }
-        let moving: Vec<PathBuf> = pairs.iter().map(|(from, _)| from.clone()).collect();
-        for (from, to) in &pairs {
-            if from == to || moving.iter().any(|other| same_path(other, to)) {
-                continue;
-            }
-            if let Some(error) = rename_target_error(from, to) {
-                self.toast_error(error);
-                return;
-            }
+    }
+
+    fn rename_recorded(&mut self, mut pairs: Vec<(PathBuf, PathBuf)>) {
+        pairs.retain(|(from, to)| from != to);
+        if !pairs.is_empty() && self.run_renames(&pairs) {
+            self.state.ops.undo_stack.push(UndoEntry::Rename { pairs });
         }
-        let steps = plan_batch_renames(&pairs);
-        for (from, to) in &pairs {
-            if from != to {
-                self.state.ops.undo_stack.push(UndoEntry::Rename {
-                    from: from.clone(),
-                    to: to.clone(),
+    }
+
+    /// Rename every pair unless that would replace an unrelated existing entry,
+    /// which is reported instead. Each step reports like a normal rename so the
+    /// listing refreshes as before.
+    fn run_renames(&mut self, pairs: &[(PathBuf, PathBuf)]) -> bool {
+        if let Some(error) = batch_target_error(pairs) {
+            self.toast_error(error);
+            return false;
+        }
+        let mut jobs = Vec::new();
+        for (from, to) in plan_batch_renames(pairs) {
+            // Keep any tags attached to the renamed path (and its subtree). Follow
+            // the ordered steps: chained names would otherwise mix up their tags.
+            let _ = self
+                .tag_db_tx
+                .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
+                    old: from.clone(),
+                    new: to.clone(),
                 });
-                let _ = self
-                    .tag_db_tx
-                    .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
-                        old: from.clone(),
-                        new: to.clone(),
-                    });
-            }
+            let op_id = self.state.next_op_id();
+            let affected = self.affected_tabs_for_path(&from);
+            jobs.push((from, to, op_id, affected));
         }
-        let jobs: Vec<_> = steps
-            .into_iter()
-            .map(|(from, to)| {
-                let op_id = self.state.next_op_id();
-                let affected = self.affected_tabs_for_path(&from);
-                (from, to, op_id, affected)
-            })
-            .collect();
         let tx = self.tx.clone();
         #[cfg(windows)]
         let owner = self.hwnd;
@@ -438,6 +483,7 @@ impl App {
                 atlas_core::fs::ops::rename_file(from, to, op_id, tx.clone(), affected).await;
             }
         });
+        true
     }
 
     /// Paste shortcut: a `.lnk` on Windows, a symbolic link on Linux, for each
@@ -1384,34 +1430,7 @@ impl App {
     }
 
     pub(crate) fn rename_file(&mut self, from: PathBuf, to: PathBuf) {
-        // Renaming onto an existing entry would fail (or worse); only the
-        // case-change of the same file is allowed.
-        if let Some(error) = rename_target_error(&from, &to) {
-            self.toast_error(error);
-            return;
-        }
-        self.state.ops.undo_stack.push(UndoEntry::Rename {
-            from: from.clone(),
-            to: to.clone(),
-        });
-        // Keep any tags attached to the renamed path (and its subtree).
-        let _ = self
-            .tag_db_tx
-            .send(atlas_core::fs::tag_db::TagDbCmd::RenamePath {
-                old: from.clone(),
-                new: to.clone(),
-            });
-        let op_id = self.state.next_op_id();
-        let affected = self.affected_tabs_for_path(&from);
-        let tx = self.tx.clone();
-        #[cfg(windows)]
-        let owner = self.hwnd;
-        self.rt.spawn(async move {
-            #[cfg(windows)]
-            crate::shell_file_operation::rename_file(from, to, op_id, tx, affected, owner).await;
-            #[cfg(not(windows))]
-            atlas_core::fs::ops::rename_file(from, to, op_id, tx, affected).await;
-        });
+        self.rename_recorded(vec![(from, to)]);
     }
 
     pub(crate) fn create_dir(&mut self, path: PathBuf) {
@@ -1471,24 +1490,14 @@ impl App {
     pub(crate) fn undo(&mut self) {
         if let Some(entry) = self.state.ops.undo_stack.undo.pop_back() {
             match &entry {
-                UndoEntry::Rename { from, to } => {
-                    let from = from.clone();
-                    let to = to.clone();
-                    let op_id = self.state.next_op_id();
-                    let affected = self.affected_tabs_for_path(&to);
-                    let tx = self.tx.clone();
-                    // Reverse: rename 'to' back to 'from'
-                    #[cfg(windows)]
-                    let owner = self.hwnd;
-                    self.rt.spawn(async move {
-                        #[cfg(windows)]
-                        crate::shell_file_operation::rename_file(
-                            to, from, op_id, tx, affected, owner,
-                        )
-                        .await;
-                        #[cfg(not(windows))]
-                        atlas_core::fs::ops::rename_file(to, from, op_id, tx, affected).await;
-                    });
+                UndoEntry::Rename { pairs } => {
+                    let reversed: Vec<_> = pairs
+                        .iter()
+                        .map(|(from, to)| (to.clone(), from.clone()))
+                        .collect();
+                    if !self.run_renames(&reversed) {
+                        return;
+                    }
                 }
                 UndoEntry::Move { pairs } => {
                     // Reverse each executed pair exactly: dst goes back to src.
@@ -1546,23 +1555,10 @@ impl App {
                 UndoEntry::Copy { pairs } => {
                     self.spawn_transfer_exact(pairs.clone(), TransferKind::Copy);
                 }
-                UndoEntry::Rename { from, to } => {
-                    let op_id = self.state.next_op_id();
-                    let affected = self.affected_tabs_for_path(from);
-                    let tx = self.tx.clone();
-                    let from = from.clone();
-                    let to = to.clone();
-                    #[cfg(windows)]
-                    let owner = self.hwnd;
-                    self.rt.spawn(async move {
-                        #[cfg(windows)]
-                        crate::shell_file_operation::rename_file(
-                            from, to, op_id, tx, affected, owner,
-                        )
-                        .await;
-                        #[cfg(not(windows))]
-                        atlas_core::fs::ops::rename_file(from, to, op_id, tx, affected).await;
-                    });
+                UndoEntry::Rename { pairs } => {
+                    if !self.run_renames(pairs) {
+                        return;
+                    }
                 }
                 UndoEntry::Trash { paths } => {
                     self.delete_files_opts(paths.clone(), true, false);

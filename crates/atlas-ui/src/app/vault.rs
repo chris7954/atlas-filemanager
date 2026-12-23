@@ -642,12 +642,11 @@ impl App {
         let public_undo = |entry: &atlas_model::undo::UndoEntry| {
             use atlas_model::undo::UndoEntry;
             match entry {
-                UndoEntry::Move { pairs } | UndoEntry::Copy { pairs } => pairs
+                UndoEntry::Move { pairs }
+                | UndoEntry::Copy { pairs }
+                | UndoEntry::Rename { pairs } => pairs
                     .iter()
                     .all(|(a, b)| !a.starts_with(source) && !b.starts_with(source)),
-                UndoEntry::Rename { from, to } => {
-                    !from.starts_with(source) && !to.starts_with(source)
-                }
                 UndoEntry::Trash { paths } => paths.iter().all(|path| !path.starts_with(source)),
             }
         };
