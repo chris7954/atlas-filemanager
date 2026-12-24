@@ -71,8 +71,9 @@ pub(crate) fn delimited_bytes(bytes: &[u8], default_delimiter: u8, clipped: bool
     }
 }
 
-/// UTF-8 (BOM stripped) or, failing that, Windows-1252 — what Excel writes on
-/// Windows for "CSV (delimitado por comas)".
+/// UTF-8 (BOM stripped) or, failing that, the system's ANSI code page — what
+/// Excel writes on Windows for "CSV (delimitado por comas)". Windows-1252 is
+/// the last resort.
 fn decode_delimited_text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let little = bytes[0] == 0xff;
@@ -95,7 +96,8 @@ fn decode_delimited_text(bytes: &[u8]) -> String {
             // Only the cut-off tail is invalid (bounded read split a char).
             String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned()
         }
-        Err(_) => bytes.iter().map(|&b| windows_1252(b)).collect(),
+        Err(_) => crate::fs::preview::encoding::decode_ansi(bytes)
+            .unwrap_or_else(|| bytes.iter().map(|&b| windows_1252(b)).collect()),
     }
 }
 
