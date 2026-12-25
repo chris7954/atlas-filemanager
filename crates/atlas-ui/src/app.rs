@@ -1837,13 +1837,13 @@ impl App {
 
     /// The user is picking items in `pane`: a listing that arrives later must not
     /// move the selection to a new or renamed item anymore. Input that comes before
-    /// a newly opened folder is shown doesn't count.
+    /// a newly opened folder shows its first rows doesn't count.
     pub(crate) fn expire_pending_select(&mut self, pane: TileId) {
         let opening = self
             .state
             .tab_states
             .get(&pane)
-            .is_some_and(|ts| ts.pending_appear);
+            .is_some_and(|ts| ts.pending_appear && ts.entries.is_empty());
         if !opening {
             self.pending_select.take_if(|(tile, _)| *tile == pane);
         }

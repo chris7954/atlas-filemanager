@@ -2059,6 +2059,8 @@ impl App {
                             .tree_expanded
                             .iter()
                             .all(|path| !self.tree_loading.contains_key(&(id, path.clone())))
+                        // Tree view requests what a refresh left without a listing.
+                        && (!self.selection_is_tree(id) || state.tree_is_listed())
                         && (transfer.miller_columns.is_empty()
                             || state.miller.columns.iter().all(|column| {
                                 matches!(column.load_state, LoadState::Loaded | LoadState::Error(_))

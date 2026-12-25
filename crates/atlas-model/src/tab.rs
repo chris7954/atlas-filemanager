@@ -1231,14 +1231,24 @@ impl TabState {
             self.tree.children.clear();
             return Vec::new();
         }
-        let open: Vec<_> = self
-            .visible_tree_rows_snapshot()
+        let open = self.open_tree_folders();
+        self.tree.children.retain(|path, _| open.contains(path));
+        open
+    }
+
+    fn open_tree_folders(&self) -> Vec<std::path::PathBuf> {
+        self.visible_tree_rows_snapshot()
             .into_iter()
             .filter(|(_, _, is_expanded, _)| *is_expanded)
             .map(|(entry, ..)| entry.path())
-            .collect();
-        self.tree.children.retain(|path, _| open.contains(path));
-        open
+            .collect()
+    }
+
+    /// Whether every open folder on display has its listing.
+    pub fn tree_is_listed(&self) -> bool {
+        self.open_tree_folders()
+            .iter()
+            .all(|folder| self.tree.children.contains_key(folder))
     }
 
     /// Store a finished listing of a tree folder, or `None` if it failed. An open
@@ -2016,6 +2026,7 @@ mod tests {
         assert_eq!(folders, [open.path(), nested.path()]);
         // Nothing flickers while the new listings load.
         assert_eq!(ts.visible_tree_rows().len(), rows);
+        assert!(ts.tree_is_listed());
         assert!(!ts.tree.children.contains_key(&closed.path()));
         assert!(!ts.tree.children.contains_key(&hidden_below_closed.path()));
     }
@@ -2029,8 +2040,10 @@ mod tests {
         ts.set_entries(vec![folder].into());
 
         ts.tree.expanded.insert(path.clone());
+        assert!(!ts.tree_is_listed());
         ts.set_tree_children(path.clone(), None);
         assert_eq!(ts.tree.children[&path].len(), 0);
+        assert!(ts.tree_is_listed());
         ts.set_tree_children(path.clone(), Some(old));
         ts.set_tree_children(path.clone(), None);
         assert_eq!(ts.tree.children[&path].len(), 1);
