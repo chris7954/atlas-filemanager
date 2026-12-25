@@ -1,4 +1,5 @@
 use atlas_model::app_state::{BgResult, FsChange};
+use atlas_model::file_entry::{FileEntry, FileEntryData};
 use std::path::{Path, PathBuf};
 
 pub struct WatcherHandle {
@@ -76,6 +77,67 @@ fn coalesce_rename_chains(events: Vec<Change>) -> Vec<Change> {
 
 fn involved(changes: &[Change], path: &Path) -> bool {
     changes.iter().any(|change| change.involves(path))
+}
+
+/// Turn the raw events of one batch into list changes with their final metadata.
+async fn read_changes(events: Vec<Change>) -> Vec<FsChange> {
+    let mut changes = Vec::new();
+    let mut events = coalesce_rename_chains(events).into_iter();
+    while let Some(event) = events.next() {
+        let path = match &event {
+            Change::Upsert(path) | Change::Remove(path) => Some(path),
+            Change::Rename(_, to) => Some(to),
+            Change::Rescan => None,
+        };
+        if path.is_some_and(|path| {
+            super::scan_policy::is_scan_excluded(path)
+                && crate::vault::live::mount_root(path).is_none()
+        }) {
+            continue;
+        }
+        match event {
+            Change::Remove(path) => changes.push(FsChange::Remove(path)),
+            Change::Upsert(path) => match super::list::entry_for_path(&path).await {
+                Some(entry) => changes.push(FsChange::Upsert(entry)),
+                None if !path.exists() => changes.push(FsChange::Remove(path)),
+                None => {}
+            },
+            Change::Rename(from, to) => match renamed_entry(&to, events.as_slice()).await {
+                Some(entry) => changes.push(FsChange::Rename { from, entry }),
+                None => changes.push(FsChange::Remove(from)),
+            },
+            Change::Rescan => unreachable!(),
+        }
+    }
+    changes
+}
+
+/// The entry for a file that was renamed to `to`. If `later` changes moved it on,
+/// nothing is left at `to`, so the details come from where it ended up. That keeps
+/// the file identifiable from its first name to its last.
+async fn renamed_entry(to: &Path, later: &[Change]) -> Option<FileEntry> {
+    if let Some(entry) = super::list::entry_for_path(to).await {
+        return Some(entry);
+    }
+    let last = later.iter().fold(to, |path, change| match change {
+        Change::Rename(from, to) if from == path => to,
+        _ => path,
+    });
+    if last == to {
+        return None;
+    }
+    let entry = super::list::entry_for_path(last).await?;
+    Some(FileEntry::from(FileEntryData {
+        name: to.file_name()?.to_string_lossy().into(),
+        path: to.to_path_buf(),
+        kind: entry.kind(),
+        size: entry.size(),
+        modified: entry.modified,
+        _is_hidden: entry.is_hidden(),
+        _is_symlink: entry.is_symlink(),
+        archive_root: None,
+        recycle_info: None,
+    }))
 }
 
 pub fn watch_path(path: &Path, tx: flume::Sender<BgResult>) -> anyhow::Result<WatcherHandle> {
@@ -198,44 +260,7 @@ fn watch_path_with_mode(
                 // A panic resolving one batch must not end the watcher thread;
                 // fall back to a full rescan, which needs no per-event state.
                 let changes = crate::util::guard::contain("fs-watcher", || {
-                    runtime.block_on(async {
-                        let mut changes = Vec::new();
-                        for event in coalesce_rename_chains(events) {
-                            let path = match &event {
-                                Change::Upsert(path) | Change::Remove(path) => Some(path),
-                                Change::Rename(_, to) => Some(to),
-                                Change::Rescan => None,
-                            };
-                            if path.is_some_and(|path| {
-                                super::scan_policy::is_scan_excluded(path)
-                                    && crate::vault::live::mount_root(path).is_none()
-                            }) {
-                                continue;
-                            }
-                            match event {
-                                Change::Remove(path) => changes.push(FsChange::Remove(path)),
-                                Change::Upsert(path) => {
-                                    match super::list::entry_for_path(&path).await {
-                                        Some(entry) => changes.push(FsChange::Upsert(entry)),
-                                        None if !path.exists() => {
-                                            changes.push(FsChange::Remove(path))
-                                        }
-                                        None => {}
-                                    }
-                                }
-                                Change::Rename(from, to) => {
-                                    match super::list::entry_for_path(&to).await {
-                                        Some(entry) => {
-                                            changes.push(FsChange::Rename { from, entry })
-                                        }
-                                        None => changes.push(FsChange::Remove(from)),
-                                    }
-                                }
-                                Change::Rescan => unreachable!(),
-                            }
-                        }
-                        changes
-                    })
+                    runtime.block_on(read_changes(events))
                 });
                 let Ok(changes) = changes else {
                     if tx.send(BgResult::FsEvent(directory.clone())).is_err() {
@@ -320,6 +345,35 @@ mod tests {
             2,
             "still one rename from a to b: {replaced:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_file_is_followed_through_a_name_it_had_only_in_between() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        let rename = |from: &str, to: &str| Change::Rename(path(from), path(to));
+        std::fs::write(path("a"), b"new").unwrap();
+        std::fs::write(path("b"), b"original").unwrap();
+        // Both batches moved the original from a to b by way of t.
+        let swapped = vec![rename("a", "t"), rename("b", "a"), rename("t", "b")];
+        let replaced = vec![
+            rename("a", "t"),
+            Change::Upsert(path("a")),
+            Change::Upsert(path("b")),
+            rename("t", "b"),
+        ];
+        for events in [swapped, replaced] {
+            let mut original = path("a");
+            for change in &read_changes(events).await {
+                match change {
+                    FsChange::Rename { from, entry } if *from == original => {
+                        original = entry.path();
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(original, path("b"));
+        }
     }
 
     #[test]
