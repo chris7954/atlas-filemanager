@@ -338,6 +338,27 @@ pub struct TransferPair {
     pub on_conflict: Resolution,
 }
 
+/// What to do with the folders of [`TransferReport::emptied`] when their merge is
+/// undone or done again.
+#[derive(Debug, Clone, Default)]
+pub enum EmptiedFolders {
+    #[default]
+    None,
+    /// Create them before the items go back.
+    Restore(Vec<PathBuf>),
+    /// Remove them after the items left, as far as they are empty.
+    Remove(Vec<PathBuf>),
+}
+
+impl EmptiedFolders {
+    pub fn paths(&self) -> &[PathBuf] {
+        match self {
+            Self::None => &[],
+            Self::Restore(paths) | Self::Remove(paths) => paths,
+        }
+    }
+}
+
 pub struct BuildOutcome {
     pub pairs: Vec<TransferPair>,
     pub skipped: Vec<PathBuf>,
@@ -1050,20 +1071,12 @@ async fn merge_folder(
     FileOutcome::Done
 }
 
-/// Put back the folders that a merge emptied, see [`TransferReport::emptied`].
-pub async fn restore_folders(folders: Vec<PathBuf>) {
-    for folder in folders {
-        if let Err(error) = tokio::fs::create_dir_all(ext_path(&folder)).await {
-            tracing::warn!(%error, "could not put back a merged folder");
-        }
-    }
-}
-
 /// Execute planned pairs and report a [`TransferReport`] via
 /// [`BgResult::TransferComplete`]. Never panics, never swallows an error.
 #[allow(clippy::too_many_arguments)] // reason: one self-contained op descriptor per arg
 pub async fn execute(
     pairs: Vec<TransferPair>,
+    folders: EmptiedFolders,
     kind: TransferKind,
     origin: TransferOrigin,
     op_id: u64,
@@ -1130,6 +1143,14 @@ pub async fn execute(
         started_at: Instant::now(),
     };
 
+    if let EmptiedFolders::Restore(folders) = &folders {
+        for folder in folders {
+            if let Err(e) = tokio::fs::create_dir_all(ext_path(folder)).await {
+                ctx.errors.push(op_error(folder, &e));
+            }
+        }
+    }
+
     let mut repeated: (OpErrorKind, usize) = (OpErrorKind::Msg(String::new()), 0);
 
     'pairs: for pair in &pairs {
@@ -1189,14 +1210,6 @@ pub async fn execute(
         ctx.send_progress(true);
         let errors_before = ctx.errors.len();
 
-        if origin == TransferOrigin::Undo {
-            // The folder the item came from may be gone, for example after it was
-            // merged into another one. If this fails, so does the transfer below.
-            if let Some(parent) = dst.parent() {
-                let _ = tokio::fs::create_dir_all(ext_path(parent)).await;
-            }
-        }
-
         let outcome = if merge_dirs {
             merge_folder(src, &dst, kind, &mut ctx).await
         } else {
@@ -1231,6 +1244,13 @@ pub async fn execute(
 
         ctx.files_done += 1;
         ctx.send_progress(true);
+    }
+
+    if let EmptiedFolders::Remove(folders) = &folders {
+        for folder in folders {
+            // Fails for a folder that holds something, and that one should stay.
+            let _ = tokio::fs::remove_dir(ext_path(folder)).await;
+        }
     }
 
     report.errors.append(&mut ctx.errors);
@@ -1297,17 +1317,18 @@ mod tests {
         kind: TransferKind,
         cancel: Arc<AtomicBool>,
     ) -> TransferReport {
-        run_from(TransferOrigin::Menu, pairs, kind, cancel).await
+        run_with(EmptiedFolders::None, pairs, kind, cancel).await
     }
 
-    async fn run_from(
-        origin: TransferOrigin,
+    async fn run_with(
+        folders: EmptiedFolders,
         pairs: Vec<TransferPair>,
         kind: TransferKind,
         cancel: Arc<AtomicBool>,
     ) -> TransferReport {
         let (tx, rx) = flume::unbounded();
-        execute(pairs, kind, origin, 1, tx, cancel, Vec::new()).await;
+        let origin = TransferOrigin::Menu;
+        execute(pairs, folders, kind, origin, 1, tx, cancel, Vec::new()).await;
         loop {
             match rx.recv().expect("channel closed without TransferComplete") {
                 BgResult::TransferComplete { report, .. } => return report,
@@ -1870,8 +1891,8 @@ mod tests {
                 on_conflict: Resolution::Rename,
             })
             .collect();
-        let report = run_from(
-            TransferOrigin::Undo,
+        let report = run_with(
+            EmptiedFolders::Restore(report.emptied),
             back,
             TransferKind::Move,
             not_cancelled(),
@@ -1927,12 +1948,39 @@ mod tests {
             report.emptied,
             [src.clone(), src.join("empty"), src.join("sub")]
         );
-        restore_folders(report.emptied).await;
-        assert!(src.join("empty").is_dir() && src.join("sub").is_dir());
+    }
 
+    #[tokio::test]
+    async fn copying_a_folder_into_another_empties_none() {
+        let tmp = tempfile::tempdir().unwrap();
         let (src, dst) = folders_to_merge(tmp.path());
         let report = run(merge(&src, &dst), TransferKind::Copy, not_cancelled()).await;
         assert!(report.emptied.is_empty(), "{:?}", report.emptied);
+    }
+
+    #[tokio::test]
+    async fn emptied_folders_come_back_and_go_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("A");
+        // A merge lists the folders inside before the one around them.
+        let emptied = vec![src.join("empty"), src.join("used"), src.clone()];
+        let folders =
+            |step: EmptiedFolders| run_with(step, Vec::new(), TransferKind::Move, not_cancelled());
+        let report = folders(EmptiedFolders::Restore(emptied.clone())).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(emptied.iter().all(|folder| folder.is_dir()));
+
+        write(&src.join("used").join("later.txt"), "later");
+        let report = folders(EmptiedFolders::Remove(emptied.clone())).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!src.join("empty").exists());
+        assert!(src.join("used").join("later.txt").exists());
+
+        fs::remove_dir_all(&src).unwrap();
+        write(&src, "a file took the name");
+        let report = folders(EmptiedFolders::Restore(vec![src.clone()])).await;
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].path, src);
     }
 
     #[cfg(unix)]
