@@ -1704,13 +1704,16 @@ impl App {
                     }
                     // Undo records what actually happened; undo/redo runs don't
                     // re-record themselves.
-                    if !report.created.is_empty()
+                    if !(report.created.is_empty() && report.emptied.is_empty())
                         && origin != atlas_model::ops::TransferOrigin::Undo
                     {
                         let pairs = report.created;
                         self.state.ops.undo_stack.push(match kind {
                             atlas_model::ops::TransferKind::Move => {
-                                atlas_model::undo::UndoEntry::Move { pairs }
+                                atlas_model::undo::UndoEntry::Move {
+                                    pairs,
+                                    emptied: report.emptied,
+                                }
                             }
                             atlas_model::ops::TransferKind::Copy => {
                                 atlas_model::undo::UndoEntry::Copy { pairs }

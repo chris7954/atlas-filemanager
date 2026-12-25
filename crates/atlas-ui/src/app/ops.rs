@@ -1490,7 +1490,8 @@ impl App {
                         atlas_core::fs::ops::rename_file(to, from, op_id, tx, affected).await;
                     });
                 }
-                UndoEntry::Move { pairs } => {
+                UndoEntry::Move { pairs, emptied } => {
+                    self.rt.spawn(transfer::restore_folders(emptied.clone()));
                     // Reverse each executed pair exactly: dst goes back to src.
                     let rev = pairs.iter().map(|(src, dst)| (dst.clone(), src.clone()));
                     self.spawn_transfer_exact(rev.collect(), TransferKind::Move);
@@ -1540,7 +1541,7 @@ impl App {
     pub(crate) fn redo(&mut self) {
         if let Some(entry) = self.state.ops.undo_stack.redo.pop_back() {
             match &entry {
-                UndoEntry::Move { pairs } => {
+                UndoEntry::Move { pairs, .. } => {
                     self.spawn_transfer_exact(pairs.clone(), TransferKind::Move);
                 }
                 UndoEntry::Copy { pairs } => {

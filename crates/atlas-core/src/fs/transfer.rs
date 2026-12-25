@@ -409,6 +409,8 @@ struct TransferCtx {
     errors: Vec<OpError>,
     /// See [`TransferReport::created`].
     created: Vec<(PathBuf, PathBuf)>,
+    /// See [`TransferReport::emptied`].
+    emptied: Vec<PathBuf>,
     started_at: Instant,
 }
 
@@ -956,6 +958,11 @@ async fn transfer_item(
     }
     let outcome = copy_recursive(src, dst, ctx).await;
     if matches!(outcome, FileOutcome::Cancelled) || ctx.errors.len() > errors_before {
+        // Undo can recycle a partial copy. A partial move is not recorded: some of
+        // the source may be gone already, so this could be the only copy.
+        if kind == TransferKind::Copy && dst.exists() {
+            ctx.created.push((src.to_path_buf(), dst.to_path_buf()));
+        }
         return outcome;
     }
     if kind == TransferKind::Move {
@@ -982,13 +989,14 @@ async fn merge_folder(
     kind: TransferKind,
     ctx: &mut TransferCtx,
 ) -> FileOutcome {
-    let is_link = |path: &Path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink());
-    // What a link points to is not part of the source, so it is only copied.
-    let child_kind = if is_link(src) {
-        TransferKind::Copy
-    } else {
-        kind
-    };
+    // Moving a link does not move what it points to, so there is nothing to combine.
+    if kind == TransferKind::Move && src.is_symlink() {
+        ctx.errors.push(OpError {
+            path: src.to_path_buf(),
+            kind: OpErrorKind::AlreadyExists,
+        });
+        return FileOutcome::Done;
+    }
     let errors_before = ctx.errors.len();
     let mut names = Vec::new();
     match tokio::fs::read_dir(ext_path(src)).await {
@@ -1012,7 +1020,7 @@ async fn merge_folder(
         ctx.current_file.clone_from(&child_src);
         ctx.send_progress(false);
         let outcome = if child_src.is_dir() && child_dst.is_dir() {
-            Box::pin(merge_folder(&child_src, &child_dst, child_kind, &mut *ctx)).await
+            Box::pin(merge_folder(&child_src, &child_dst, kind, &mut *ctx)).await
         } else {
             if child_dst.exists() {
                 if let Err(e) = trash_path(&child_dst).await {
@@ -1023,27 +1031,32 @@ async fn merge_folder(
                     continue;
                 }
             }
-            transfer_item(&child_src, &child_dst, child_kind, ctx).await
+            transfer_item(&child_src, &child_dst, kind, ctx).await
         };
         if matches!(outcome, FileOutcome::Cancelled) {
             return outcome;
         }
     }
     if kind == TransferKind::Move && ctx.errors.len() == errors_before {
-        let removed = if is_link(src) {
-            remove_path(src).await
-        } else {
-            // Everything in it was moved, unless another program just added a file.
-            tokio::fs::remove_dir(ext_path(src)).await
-        };
-        if let Err(e) = removed {
-            ctx.errors.push(OpError {
+        // Everything in it was moved, unless another program just added a file.
+        match tokio::fs::remove_dir(ext_path(src)).await {
+            Ok(()) => ctx.emptied.push(src.to_path_buf()),
+            Err(e) => ctx.errors.push(OpError {
                 path: src.to_path_buf(),
                 kind: OpErrorKind::SourceNotRemoved(e.to_string()),
-            });
+            }),
         }
     }
     FileOutcome::Done
+}
+
+/// Put back the folders that a merge emptied, see [`TransferReport::emptied`].
+pub async fn restore_folders(folders: Vec<PathBuf>) {
+    for folder in folders {
+        if let Err(error) = tokio::fs::create_dir_all(ext_path(&folder)).await {
+            tracing::warn!(%error, "could not put back a merged folder");
+        }
+    }
 }
 
 /// Execute planned pairs and report a [`TransferReport`] via
@@ -1113,6 +1126,7 @@ pub async fn execute(
         cancel,
         errors: Vec::new(),
         created: Vec::new(),
+        emptied: Vec::new(),
         started_at: Instant::now(),
     };
 
@@ -1221,6 +1235,7 @@ pub async fn execute(
 
     report.errors.append(&mut ctx.errors);
     report.created = ctx.created;
+    report.emptied = ctx.emptied;
     let elapsed = ctx.started_at.elapsed();
     let bytes_per_second = if elapsed.is_zero() {
         0
@@ -1880,5 +1895,68 @@ mod tests {
         let inode = fs::metadata(src.join("new.txt")).unwrap().ino();
         run(merge(&src, &dst), TransferKind::Move, not_cancelled()).await;
         assert_eq!(fs::metadata(dst.join("new.txt")).unwrap().ino(), inode);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partly_copied_folder_can_be_taken_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("A"), tmp.path().join("copy"));
+        fs::create_dir(&src).unwrap();
+        write(&src.join("ok.txt"), "ok");
+        // A socket cannot be opened as a file, so copying it always fails.
+        let _socket = std::os::unix::net::UnixListener::bind(src.join("socket")).unwrap();
+        let report = run(merge(&src, &dst), TransferKind::Copy, not_cancelled()).await;
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.completed.is_empty());
+        assert!(dst.join("ok.txt").exists());
+        assert_eq!(report.created, [(src, dst)]);
+    }
+
+    #[tokio::test]
+    async fn emptied_folders_of_a_merge_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = folders_to_merge(tmp.path());
+        for empty in [src.join("empty"), dst.join("empty")] {
+            fs::create_dir(empty).unwrap();
+        }
+        let mut report = run(merge(&src, &dst), TransferKind::Move, not_cancelled()).await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        report.emptied.sort();
+        assert_eq!(
+            report.emptied,
+            [src.clone(), src.join("empty"), src.join("sub")]
+        );
+        restore_folders(report.emptied).await;
+        assert!(src.join("empty").is_dir() && src.join("sub").is_dir());
+
+        let (src, dst) = folders_to_merge(tmp.path());
+        let report = run(merge(&src, &dst), TransferKind::Copy, not_cancelled()).await;
+        assert!(report.emptied.is_empty(), "{:?}", report.emptied);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn moving_a_link_onto_a_folder_leaves_both_as_they_are() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = folders_to_merge(tmp.path());
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        write(&target.join("linked.txt"), "linked");
+        for link in ["link", "sub/link"] {
+            symlink(&target, src.join(link)).unwrap();
+            fs::create_dir(dst.join(link)).unwrap();
+        }
+        let report = run(merge(&src, &dst), TransferKind::Move, not_cancelled()).await;
+        let mut failed: Vec<_> = report.errors.iter().map(|error| &error.path).collect();
+        failed.sort();
+        assert_eq!(failed, [&src.join("link"), &src.join("sub").join("link")]);
+        for link in ["link", "sub/link"] {
+            assert_eq!(fs::read_link(src.join(link)).unwrap(), target);
+            assert!(!dst.join(link).join("linked.txt").exists());
+        }
+        assert!(dst.join("new.txt").exists(), "the other items still move");
+        assert!(target.join("linked.txt").exists());
     }
 }

@@ -175,6 +175,8 @@ pub struct TransferReport {
     /// `completed` for a folder merged into an existing one: that folder held other
     /// items before, so only the added ones are listed.
     pub created: Vec<(PathBuf, PathBuf)>,
+    /// Source folders that a merge left empty and removed; undo puts them back.
+    pub emptied: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
     pub errors: Vec<OpError>,
     pub cancelled: bool,
