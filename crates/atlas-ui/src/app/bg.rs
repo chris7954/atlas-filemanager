@@ -1564,8 +1564,9 @@ impl App {
                     // events; notify all panes now so they can show loading state.
                     info.notify_all = true;
                 }
-                BgResult::RenamesComplete { run, done, failed } => {
-                    self.state.ops.undo_stack.finish_renames(run, done, failed);
+                BgResult::RenamesComplete { id, done, failed } => {
+                    self.state.ops.undo_stack.finish_renames(id, done, failed);
+                    self.run_waiting_history();
                 }
                 BgResult::ClipboardPerformed { effect, paths } => {
                     // A paste target consumed our clipboard cut/copy.

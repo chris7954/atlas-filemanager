@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 
 pub enum UndoEntry {
@@ -24,6 +24,9 @@ pub enum RenameRun {
 
 #[derive(Default)]
 pub struct UndoStack {
+    /// Renames that are not finished yet, by operation. They enter the history
+    /// when it is known which files were renamed.
+    pub running: HashMap<u64, (RenameRun, UndoEntry)>,
     pub undo: VecDeque<UndoEntry>,
     pub redo: VecDeque<UndoEntry>,
 }
@@ -37,15 +40,22 @@ impl UndoStack {
         }
     }
 
+    pub fn start_renames(&mut self, id: u64, run: RenameRun, pairs: Vec<(PathBuf, PathBuf)>) {
+        self.running.insert(id, (run, UndoEntry::Rename { pairs }));
+    }
+
     /// Record a finished run of renames. `done` are the (old, new) pairs of the
     /// run that were renamed; `failed` can be tried again, so they stay where the
-    /// run came from.
+    /// run came from. A run removed from `running` meanwhile leaves no trace.
     pub fn finish_renames(
         &mut self,
-        run: RenameRun,
+        id: u64,
         done: Vec<(PathBuf, PathBuf)>,
         failed: Vec<(PathBuf, PathBuf)>,
     ) {
+        let Some((run, _)) = self.running.remove(&id) else {
+            return;
+        };
         let entry = |pairs: Vec<_>| (!pairs.is_empty()).then_some(UndoEntry::Rename { pairs });
         // An undo runs the pairs backwards; the history keeps them forwards.
         let forwards = |pairs: Vec<(PathBuf, PathBuf)>| {
@@ -87,12 +97,25 @@ mod tests {
             .collect()
     }
 
+    /// A stack after one run of renames.
+    fn finished(
+        run: RenameRun,
+        done: Vec<(PathBuf, PathBuf)>,
+        failed: Vec<(PathBuf, PathBuf)>,
+    ) -> UndoStack {
+        let mut stack = UndoStack::default();
+        stack.start_renames(1, run, [done.clone(), failed.clone()].concat());
+        assert!(stack.undo.is_empty() && stack.redo.is_empty());
+        stack.finish_renames(1, done, failed);
+        assert!(stack.running.is_empty());
+        stack
+    }
+
     #[test]
     fn only_finished_renames_enter_the_history() {
-        let mut stack = UndoStack::default();
-        stack.finish_renames(RenameRun::New, vec![], vec![pair("a", "b")]);
+        let stack = finished(RenameRun::New, vec![], vec![pair("a", "b")]);
         assert!(stack.undo.is_empty());
-        stack.finish_renames(
+        let stack = finished(
             RenameRun::New,
             vec![pair("a", "b")],
             vec![pair("locked", "c")],
@@ -101,14 +124,21 @@ mod tests {
     }
 
     #[test]
-    fn a_partly_undone_batch_can_be_redone_and_undone_further() {
+    fn renames_forgotten_while_running_stay_out_of_the_history() {
         let mut stack = UndoStack::default();
-        stack.finish_renames(RenameRun::Undo, vec![pair("b", "a")], vec![pair("d", "c")]);
+        stack.start_renames(1, RenameRun::New, vec![pair("private", "b")]);
+        stack.running.clear();
+        stack.finish_renames(1, vec![pair("private", "b")], vec![]);
+        assert!(stack.undo.is_empty());
+    }
+
+    #[test]
+    fn a_partly_undone_batch_can_be_redone_and_undone_further() {
+        let stack = finished(RenameRun::Undo, vec![pair("b", "a")], vec![pair("d", "c")]);
         assert_eq!(renames(&stack.redo), [[pair("a", "b")]]);
         assert_eq!(renames(&stack.undo), [[pair("c", "d")]]);
 
-        stack = UndoStack::default();
-        stack.finish_renames(RenameRun::Redo, vec![pair("a", "b")], vec![pair("c", "d")]);
+        let stack = finished(RenameRun::Redo, vec![pair("a", "b")], vec![pair("c", "d")]);
         assert_eq!(renames(&stack.undo), [[pair("a", "b")]]);
         assert_eq!(renames(&stack.redo), [[pair("c", "d")]]);
     }

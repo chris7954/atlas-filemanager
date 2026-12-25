@@ -177,8 +177,8 @@ pub async fn delete_files(
     });
 }
 
-/// Rename an entry and return its new path. Never replaces an existing entry,
-/// not even one created after the caller checked.
+/// Rename an entry and return its new path, without replacing an existing entry.
+/// Where the file system supports it, that includes one created at the last moment.
 #[cfg(unix)]
 pub async fn rename_file(from: PathBuf, to: PathBuf) -> Result<PathBuf, OpError> {
     let path = from.clone();
@@ -198,8 +198,8 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     use rustix::io::Errno;
     match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
-        // Some network and FUSE file systems don't support the flag; checking
-        // first is the best they allow.
+        // Some network and FUSE file systems, such as NFS, don't support the flag.
+        // Checking first leaves a tiny gap, but refusing would end renaming there.
         Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
             if to.symlink_metadata().is_ok() {
                 return Err(std::io::ErrorKind::AlreadyExists.into());

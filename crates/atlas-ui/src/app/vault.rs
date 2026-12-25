@@ -652,6 +652,11 @@ impl App {
         };
         self.state.ops.undo_stack.undo.retain(public_undo);
         self.state.ops.undo_stack.redo.retain(public_undo);
+        self.state
+            .ops
+            .undo_stack
+            .running
+            .retain(|_, (_, entry)| public_undo(entry));
         if self
             .state
             .ops

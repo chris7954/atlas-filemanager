@@ -187,7 +187,7 @@ pub enum BgResult {
     /// A run of renames ended; each step reported its own `OpComplete` before.
     /// Pairs are (old, new) in the direction of the run.
     RenamesComplete {
-        run: crate::undo::RenameRun,
+        id: u64,
         done: Vec<(PathBuf, PathBuf)>,
         failed: Vec<(PathBuf, PathBuf)>,
     },

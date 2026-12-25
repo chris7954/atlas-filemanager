@@ -226,8 +226,9 @@ where
         if let Some(parked) = log.iter().position(|(_, new)| *new == from) {
             let mut stuck = Vec::new();
             for (old, new) in log.split_off(parked).into_iter().rev() {
-                if rename(new.clone(), old.clone()).await.is_none() {
-                    stuck.push((old, new));
+                let now = rename(new.clone(), old.clone()).await.unwrap_or(new);
+                if now != old {
+                    stuck.push((old, now));
                 }
             }
             log.extend(stuck.into_iter().rev());
@@ -408,6 +409,12 @@ type PasteSource = (
     TransferOrigin,
 );
 
+/// Whether nothing exists at `path`. A path that can't be checked may still exist.
+fn is_gone(path: &std::path::Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
 /// `path` as a map key: names that differ only in case are one entry on Windows.
 fn path_key(path: &std::path::Path) -> PathBuf {
     if cfg!(windows) {
@@ -574,6 +581,31 @@ mod batch_rename_tests {
     }
 
     #[tokio::test]
+    async fn a_file_that_comes_back_under_another_name_stays_in_the_history() {
+        let dir = Path::new("dir");
+        let steps = plan_batch_renames(&pairs(dir, &[("1", "2"), ("2", "1")]));
+        let done = run_rename_steps(steps, |from, to| {
+            let new = match (from.ends_with("1"), to.ends_with("2")) {
+                (true, true) => Some(dir.join("2 (1)")),
+                (false, true) => None,
+                _ => Some(to),
+            };
+            std::future::ready(new)
+        });
+        assert_eq!(done.await, pairs(dir, &[("2", "2 (1)")]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_file_counts_as_gone() {
+        let folder = Folder::new("gone", &["1"]);
+        assert!(super::is_gone(&folder.0.join("2")));
+        assert!(!super::is_gone(&folder.0.join("1")));
+        // Checking this path fails, but not because nothing is there.
+        assert!(!super::is_gone(&folder.0.join("1/2")));
+    }
+
+    #[tokio::test]
     async fn a_name_that_was_taken_again_is_refused() {
         let folder = Folder::new("taken", &["1", "2"]);
         let batch = pairs(&folder.0, &[("1", "2"), ("2", "3")]);
@@ -609,6 +641,10 @@ impl App {
         affected.sort_unstable();
         affected.dedup();
         let op_id = self.state.next_op_id();
+        self.state
+            .ops
+            .undo_stack
+            .start_renames(op_id, run, pairs.clone());
         let tx = self.tx.clone();
         let tags = self.tag_db_tx.clone();
         #[cfg(windows)]
@@ -645,9 +681,9 @@ impl App {
             .await;
             let renamed: HashSet<&PathBuf> = done.iter().map(|(from, _)| from).collect();
             // A file that is gone can never be renamed: don't offer it again.
-            pairs.retain(|(from, _)| !renamed.contains(from) && from.symlink_metadata().is_ok());
+            pairs.retain(|(from, _)| !renamed.contains(from) && !is_gone(from));
             let _ = tx.send(BgResult::RenamesComplete {
-                run,
+                id: op_id,
                 failed: pairs,
                 done,
             });
@@ -1656,7 +1692,30 @@ impl App {
     // Undo / redo
     // -----------------------------------------------------------------------
 
+    /// Whether the history can change now. While renames are running it can't tell
+    /// what the last step is, so `action` runs after them.
+    fn history_ready(&mut self, action: fn(&mut Self)) -> bool {
+        let ready = self.state.ops.undo_stack.running.is_empty();
+        if !ready {
+            self.waiting_history.push_back(action);
+        }
+        ready
+    }
+
+    /// Run the undo and redo requests that waited for renames to finish.
+    pub(crate) fn run_waiting_history(&mut self) {
+        while self.state.ops.undo_stack.running.is_empty() {
+            let Some(action) = self.waiting_history.pop_front() else {
+                return;
+            };
+            action(self);
+        }
+    }
+
     pub(crate) fn undo(&mut self) {
+        if !self.history_ready(Self::undo) {
+            return;
+        }
         if let Some(entry) = self.state.ops.undo_stack.undo.pop_back() {
             match &entry {
                 UndoEntry::Rename { pairs } => {
@@ -1718,6 +1777,9 @@ impl App {
     }
 
     pub(crate) fn redo(&mut self) {
+        if !self.history_ready(Self::redo) {
+            return;
+        }
         if let Some(entry) = self.state.ops.undo_stack.redo.pop_back() {
             match &entry {
                 UndoEntry::Move { pairs } => {
