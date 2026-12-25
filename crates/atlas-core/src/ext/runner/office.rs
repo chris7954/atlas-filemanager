@@ -55,7 +55,7 @@ fn delimited_preview(path: &Path, default_delimiter: u8) -> PreviewResult {
 }
 
 pub(crate) fn delimited_bytes(bytes: &[u8], default_delimiter: u8, clipped: bool) -> PreviewResult {
-    let text = decode_delimited_text(bytes);
+    let text = decode_delimited_text(bytes, clipped);
     let delimiter = sniff_delimiter(&text, default_delimiter);
     let (mut rows, records_truncated) = delimited_records(&text, delimiter);
     let truncated = clipped || records_truncated;
@@ -73,8 +73,8 @@ pub(crate) fn delimited_bytes(bytes: &[u8], default_delimiter: u8, clipped: bool
 
 /// UTF-8 (BOM stripped) or, failing that, the system's ANSI code page — what
 /// Excel writes on Windows for "CSV (delimitado por comas)". Windows-1252 is
-/// the last resort.
-fn decode_delimited_text(bytes: &[u8]) -> String {
+/// the last resort. `clipped` bytes may end in the middle of a character.
+fn decode_delimited_text(bytes: &[u8], clipped: bool) -> String {
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         let little = bytes[0] == 0xff;
         let units: Vec<_> = bytes[2..]
@@ -92,11 +92,12 @@ fn decode_delimited_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
-        Err(e) if e.error_len().is_none() && e.valid_up_to() + 4 > bytes.len() => {
-            // Only the cut-off tail is invalid (bounded read split a char).
+        // Only the tail is incomplete. After plain ASCII, the last byte of a whole
+        // file is rather a character of the code page.
+        Err(e) if e.error_len().is_none() && (clipped || !bytes[..e.valid_up_to()].is_ascii()) => {
             String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned()
         }
-        Err(_) => crate::fs::preview::encoding::decode_ansi(bytes)
+        Err(_) => crate::fs::preview::encoding::decode_ansi(bytes, clipped)
             .unwrap_or_else(|| bytes.iter().map(|&b| windows_1252(b)).collect()),
     }
 }
@@ -390,7 +391,7 @@ mod delimited_tests {
 
     #[test]
     fn sniffs_semicolons_and_strips_bom() {
-        let text = decode_delimited_text("\u{FEFF}nombre;precio\nlápiz;0,85\n".as_bytes());
+        let text = decode_delimited_text("\u{FEFF}nombre;precio\nlápiz;0,85\n".as_bytes(), false);
         assert_eq!(sniff_delimiter(&text, b','), b';');
         assert_eq!(
             parse_delimited_line(text.lines().next().unwrap(), b';'),
@@ -406,7 +407,27 @@ mod delimited_tests {
 
     #[test]
     fn decodes_windows_1252() {
-        assert_eq!(decode_delimited_text(b"caf\xE9;\x80"), "café;€");
+        let bytes = b"caf\xE9;\x80";
+        let text: String = bytes.iter().map(|&b| windows_1252(b)).collect();
+        assert_eq!(text, "café;€");
+        // Windows tries the system's own code page first.
+        let ansi = crate::fs::preview::encoding::decode_ansi(bytes, false);
+        assert_eq!(decode_delimited_text(bytes, false), ansi.unwrap_or(text));
+    }
+
+    #[test]
+    fn only_a_cut_off_utf8_character_is_left_out() {
+        let last_byte_is_text = b"Name,\xd0";
+        let ansi = crate::fs::preview::encoding::decode_ansi(last_byte_is_text, false);
+        assert_eq!(
+            decode_delimited_text(last_byte_is_text, false),
+            ansi.unwrap_or_else(|| "Name,Ð".into())
+        );
+        assert_eq!(decode_delimited_text(last_byte_is_text, true), "Name,");
+        assert_eq!(
+            decode_delimited_text("이름,값".as_bytes().split_last().unwrap().1, false),
+            "이름,"
+        );
     }
 
     #[test]
@@ -420,7 +441,7 @@ mod delimited_tests {
         assert_eq!(rows[1], ["niño", "primera línea\n日本語 y \"comillas\""]);
         let mut utf16 = vec![0xff, 0xfe];
         utf16.extend("nombre;niño".encode_utf16().flat_map(u16::to_le_bytes));
-        assert_eq!(decode_delimited_text(&utf16), "nombre;niño");
+        assert_eq!(decode_delimited_text(&utf16, false), "nombre;niño");
     }
 
     #[test]

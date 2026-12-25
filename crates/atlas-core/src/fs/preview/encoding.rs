@@ -13,7 +13,7 @@ pub(crate) fn decode_text(bytes: Vec<u8>) -> Option<String> {
                     Some(rest) => rest.to_owned(),
                     None => text,
                 }),
-                Err(error) => decode_ansi(error.as_bytes()),
+                Err(error) => decode_ansi(error.as_bytes(), false),
             }
         }
     };
@@ -24,42 +24,57 @@ pub(crate) fn decode_text(bytes: Vec<u8>) -> Option<String> {
         .chunks_exact(2)
         .map(|pair| unit([pair[0], pair[1]]))
         .collect();
-    String::from_utf16(&units).ok()
+    String::from_utf16(&units).ok().filter(|text| is_text(text))
+}
+
+/// Whether decoded text is free of control characters that text files do not
+/// contain. Most binary data is valid UTF-16 or valid in a single-byte code
+/// page, and only these characters give it away.
+fn is_text(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{c}' | '\u{1b}'))
 }
 
 /// `bytes` read with the system's ANSI code page, which is what older Windows
 /// programs write. `None` when they are not valid text in it, and always on
-/// systems that have no such code page.
-pub(crate) fn decode_ansi(bytes: &[u8]) -> Option<String> {
+/// systems that have no such code page. `clipped` bytes may end in the middle of
+/// a character, which is then left out.
+pub(crate) fn decode_ansi(bytes: &[u8], clipped: bool) -> Option<String> {
     #[cfg(windows)]
     {
-        decode_code_page(bytes, windows::Win32::Globalization::CP_ACP)
+        use windows::Win32::Globalization::CP_ACP;
+        decode_code_page(bytes, CP_ACP, clipped)
     }
     #[cfg(not(windows))]
     {
-        let _ = bytes;
+        let _ = (bytes, clipped);
         None
     }
 }
 
-/// `bytes` read with a Windows code page. Most byte sequences are valid in a
-/// single-byte code page, so control characters that text files do not contain
-/// mark the data as binary.
+/// See [`decode_ansi`].
+#[cfg(windows)]
+fn decode_code_page(bytes: &[u8], code_page: u32, clipped: bool) -> Option<String> {
+    let text = to_utf16(bytes, code_page).or_else(|| match bytes {
+        // Characters of the ANSI code pages have at most two bytes.
+        [rest @ .., _] if clipped => to_utf16(rest, code_page),
+        _ => None,
+    })?;
+    String::from_utf16(&text).ok().filter(|text| is_text(text))
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
-fn decode_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
+fn to_utf16(bytes: &[u8], code_page: u32) -> Option<Vec<u16>> {
     use windows::Win32::Globalization::{MultiByteToWideChar, MB_ERR_INVALID_CHARS};
     // UTF-16 never needs more units than the encoded text has bytes.
     let mut wide = vec![0u16; bytes.len()];
     // SAFETY: both buffers are valid slices for the duration of the call.
     let len =
         unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide)) };
-    let len = usize::try_from(len).ok().filter(|&len| len > 0)?;
-    let text = String::from_utf16(&wide[..len]).ok()?;
-    let is_text = !text
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r' | '\u{c}' | '\u{1b}'));
-    is_text.then_some(text)
+    wide.truncate(usize::try_from(len).ok().filter(|&len| len > 0)?);
+    Some(wide)
 }
 
 #[cfg(test)]
@@ -90,6 +105,14 @@ mod tests {
     }
 
     #[test]
+    fn utf16_with_binary_control_characters_is_not_text() {
+        assert_eq!(decode_text(vec![0xff, 0xfe, 0, 0, 1, 0]), None);
+        assert_eq!(decode_text(utf16("a\u{1}b", u16::to_be_bytes)), None);
+        let decoded = decode_text(utf16("a\tb\r\n", u16::to_le_bytes));
+        assert_eq!(decoded.as_deref(), Some("a\tb\r\n"));
+    }
+
+    #[test]
     fn utf8_byte_order_mark_is_not_part_of_the_text() {
         let decoded = decode_text(b"\xef\xbb\xbf# Title".to_vec());
         assert_eq!(decoded.as_deref(), Some("# Title"));
@@ -106,8 +129,15 @@ mod tests {
     fn code_page_text_decodes_but_binary_with_that_code_page_does_not() {
         // "메모" in code page 949.
         let raw = [0xb8, 0xde, 0xb8, 0xf0];
-        assert_eq!(decode_code_page(&raw, 949).as_deref(), Some("메모"));
-        assert_eq!(decode_code_page(&[0xb8], 949), None);
-        assert_eq!(decode_code_page(b"\xb8\xde\x00\x01", 949), None);
+        assert_eq!(decode_code_page(&raw, 949, false).as_deref(), Some("메모"));
+        assert_eq!(decode_code_page(b"\xb8\xde\x00\x01", 949, false), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_character_cut_off_by_a_clipped_read_is_left_out() {
+        let cut = [0xb8, 0xde, 0xb8];
+        assert_eq!(decode_code_page(&cut, 949, true).as_deref(), Some("메"));
+        assert_eq!(decode_code_page(&cut, 949, false), None);
     }
 }
