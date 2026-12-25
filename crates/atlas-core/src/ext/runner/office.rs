@@ -89,12 +89,17 @@ fn decode_delimited_text(bytes: &[u8], clipped: bool) -> String {
             .collect();
         return String::from_utf16_lossy(&units);
     }
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let (bytes, marked) = bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .map_or((bytes, false), |rest| (rest, true));
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_owned(),
-        // Only the tail is incomplete. After plain ASCII, the last byte of a whole
-        // file is rather a character of the code page.
-        Err(e) if e.error_len().is_none() && (clipped || !bytes[..e.valid_up_to()].is_ascii()) => {
+        // Only the tail is incomplete. After plain ASCII without a byte order mark,
+        // the last byte of a whole file is rather a character of the code page.
+        Err(e)
+            if e.error_len().is_none()
+                && (clipped || marked || !bytes[..e.valid_up_to()].is_ascii()) =>
+        {
             String::from_utf8_lossy(&bytes[..e.valid_up_to()]).into_owned()
         }
         Err(_) => crate::fs::preview::encoding::decode_ansi(bytes, clipped)
@@ -424,6 +429,8 @@ mod delimited_tests {
             ansi.unwrap_or_else(|| "Name,Ð".into())
         );
         assert_eq!(decode_delimited_text(last_byte_is_text, true), "Name,");
+        let marked = [b"\xEF\xBB\xBF".as_slice(), last_byte_is_text].concat();
+        assert_eq!(decode_delimited_text(&marked, false), "Name,");
         assert_eq!(
             decode_delimited_text("이름,값".as_bytes().split_last().unwrap().1, false),
             "이름,"
