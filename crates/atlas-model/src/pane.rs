@@ -246,6 +246,19 @@ impl TabData {
         }
     }
 
+    /// Tab that starts out the way the user's settings say.
+    pub fn for_new_tab(path: PathBuf, settings: &crate::settings::Settings) -> Self {
+        Self {
+            folder_order: settings.folder_order,
+            ..Self::with_view(
+                path,
+                settings.view_mode.clone(),
+                settings.thumbnail_size,
+                settings.show_inspector,
+            )
+        }
+    }
+
     /// Pure snapshot reconciliation; the platform queries volumes off-thread.
     /// Archive tabs track the physical archive rather than its virtual members.
     pub fn reconcile_volume(&mut self, volumes: &[(PathBuf, u32)]) -> bool {
@@ -276,6 +289,32 @@ const fn default_true() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_tab_follows_the_settings() {
+        let settings = crate::settings::Settings {
+            view_mode: ViewMode::Grid,
+            thumbnail_size: 96.0,
+            show_inspector: true,
+            folder_order: FolderOrder::Mixed,
+            ..Default::default()
+        };
+
+        let tab = TabData::for_new_tab("/files".into(), &settings);
+
+        assert_eq!(tab.location, Location::Directory("/files".into()));
+        assert_eq!(tab.view_mode, ViewMode::Grid);
+        assert_eq!(tab.thumbnail_size, 96.0);
+        assert!(tab.preview_enabled);
+        assert_eq!(tab.folder_order, FolderOrder::Mixed);
+    }
+
+    #[test]
+    fn settings_saved_before_the_folder_order_existed_keep_folders_first() {
+        let settings: crate::settings::Settings =
+            serde_json::from_str(r#"{"view_mode":"Grid"}"#).unwrap();
+        assert_eq!(settings.folder_order, FolderOrder::FoldersFirst);
+    }
 
     #[test]
     fn folder_order_migrates_legacy_booleans_and_roundtrips_all_three_states() {

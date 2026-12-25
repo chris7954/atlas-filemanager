@@ -577,15 +577,10 @@ impl App {
                     }
                 }
                 Action::SetFolderOrder(tile, order) => {
-                    let sort = match self.state.pane_tree.tiles.get_mut(tile) {
-                        Some(Tile::Pane(p)) => {
-                            p.folder_order = order;
-                            Some((p.sort_col.clone(), p.sort_dir.clone(), p.folder_order))
-                        }
-                        _ => None,
-                    };
-                    if let Some((col, dir, folder_order)) = sort {
-                        self.resort_entries_in_place(tile, &col, &dir, folder_order);
+                    if let Some((col, dir)) = self.state.set_folder_order(tile, order) {
+                        // Another window or the next launch reads this from disk.
+                        atlas_core::util::config::save_settings(&self.state.settings);
+                        self.resort_entries_in_place(tile, &col, &dir, order);
                     }
                 }
                 Action::ToggleShowFiles(tile) | Action::ToggleShowFolders(tile) => {
