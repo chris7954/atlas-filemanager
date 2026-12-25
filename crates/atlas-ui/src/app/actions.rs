@@ -60,6 +60,19 @@ impl App {
         for action in actions {
             self.observe_guide(&action);
             match action {
+                Action::Select { tile, .. }
+                | Action::MillerSelect { tile, .. }
+                | Action::MillerToggleSelect { tile, .. } => self.expire_pending_select(tile),
+                Action::SelectAll
+                | Action::InvertSelection
+                | Action::MoveSelection { .. }
+                | Action::MoveCursor(_)
+                | Action::ToggleSelectionCursor => {
+                    self.expire_pending_select(self.state.focused_tile);
+                }
+                _ => {}
+            }
+            match action {
                 Action::Navigate { tab, path } => self.navigate(tab, path),
                 Action::NavigateLocation { tab, location } => {
                     self.navigate_to(tab, location, crate::app::nav::NavKind::Push)

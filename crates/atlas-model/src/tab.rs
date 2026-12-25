@@ -1241,6 +1241,24 @@ impl TabState {
         open
     }
 
+    /// Store a finished listing of a tree folder, or `None` if it failed. An open
+    /// folder then keeps the rows it had; a folder that was closed meanwhile keeps
+    /// nothing, so reopening it reads the disk.
+    pub fn set_tree_children(
+        &mut self,
+        folder: std::path::PathBuf,
+        entries: Option<Vec<FileEntry>>,
+    ) {
+        if !self.tree.is_expanded(&folder) {
+            self.tree.children.remove(&folder);
+        } else if let Some(entries) = entries {
+            self.tree.children.insert(folder, entries.into());
+        } else {
+            // Without any listing the view would ask for one on every frame.
+            self.tree.children.entry(folder).or_default();
+        }
+    }
+
     /// Read-only projection for selection/preview queries between render passes.
     /// Recompute only when the cached root filter no longer describes this state.
     pub fn visible_tree_rows_snapshot(&self) -> Vec<(&FileEntry, usize, bool, bool)> {
@@ -2000,6 +2018,29 @@ mod tests {
         assert_eq!(ts.visible_tree_rows().len(), rows);
         assert!(!ts.tree.children.contains_key(&closed.path()));
         assert!(!ts.tree.children.contains_key(&hidden_below_closed.path()));
+    }
+
+    #[test]
+    fn a_failed_or_late_tree_listing_leaves_no_wrong_rows() {
+        let mut ts = TabState::default();
+        let folder = entry("folder", FileKind::Dir);
+        let path = folder.path();
+        let old = vec![child(&folder, "old.txt", FileKind::File)];
+        ts.set_entries(vec![folder].into());
+
+        ts.tree.expanded.insert(path.clone());
+        ts.set_tree_children(path.clone(), None);
+        assert_eq!(ts.tree.children[&path].len(), 0);
+        ts.set_tree_children(path.clone(), Some(old));
+        ts.set_tree_children(path.clone(), None);
+        assert_eq!(ts.tree.children[&path].len(), 1);
+        ts.set_tree_children(path.clone(), Some(Vec::new()));
+        assert_eq!(ts.tree.children[&path].len(), 0);
+
+        // The folder was closed while its listing was on the way.
+        ts.tree.expanded.remove(&path);
+        ts.set_tree_children(path.clone(), Some(Vec::new()));
+        assert!(!ts.tree.children.contains_key(&path));
     }
 
     #[test]
