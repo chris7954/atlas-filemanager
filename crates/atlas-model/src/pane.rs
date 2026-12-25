@@ -259,6 +259,20 @@ impl TabData {
         }
     }
 
+    /// Copy of this tab for a window opened from it, on `path` if given. The
+    /// window keeps the view but starts with the folder order from the settings.
+    pub fn for_new_window(
+        &self,
+        path: Option<PathBuf>,
+        settings: &crate::settings::Settings,
+    ) -> Self {
+        Self {
+            location: path.map_or_else(|| self.location.clone(), Location::Directory),
+            folder_order: settings.folder_order,
+            ..self.clone()
+        }
+    }
+
     /// Pure snapshot reconciliation; the platform queries volumes off-thread.
     /// Archive tabs track the physical archive rather than its virtual members.
     pub fn reconcile_volume(&mut self, volumes: &[(PathBuf, u32)]) -> bool {
@@ -307,6 +321,26 @@ mod tests {
         assert_eq!(tab.thumbnail_size, 96.0);
         assert!(tab.preview_enabled);
         assert_eq!(tab.folder_order, FolderOrder::Mixed);
+    }
+
+    #[test]
+    fn a_window_opened_from_a_tab_uses_the_chosen_folder_order() {
+        let mut tab = TabData::with_view("/files".into(), ViewMode::Grid, 96.0, false);
+        tab.sort_col = SortColumn::Size;
+        let settings = crate::settings::Settings {
+            folder_order: FolderOrder::Mixed,
+            ..Default::default()
+        };
+
+        let window = tab.for_new_window(Some("/other".into()), &settings);
+        assert_eq!(window.location, Location::Directory("/other".into()));
+        assert_eq!(window.folder_order, FolderOrder::Mixed);
+        assert_eq!(window.view_mode, ViewMode::Grid);
+        assert_eq!(window.sort_col, SortColumn::Size);
+
+        let same_folder = tab.for_new_window(None, &settings);
+        assert_eq!(same_folder.location, tab.location);
+        assert_eq!(tab.folder_order, FolderOrder::FoldersFirst);
     }
 
     #[test]

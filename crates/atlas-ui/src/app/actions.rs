@@ -2148,10 +2148,8 @@ impl App {
             .or_else(dirs::home_dir);
         #[cfg(windows)]
         {
-            if let Some(mut data) = self.tab_data_for(self.state.focused_tile).cloned() {
-                if let Some(path) = target_dir {
-                    data.location = atlas_model::location::Location::Directory(path);
-                }
+            if let Some(tab) = self.tab_data_for(self.state.focused_tile) {
+                let data = tab.for_new_window(target_dir, &self.state.settings);
                 self.transfer_tab_to_window(data, false);
                 return;
             }
