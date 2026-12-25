@@ -579,6 +579,7 @@ pub(crate) async fn transfer_with_fallback(
                                     !((error.path == pair.src || error.path == pair.dst)
                                         && error.kind == OpErrorKind::PermissionDenied)
                                 });
+                                report.created.push((pair.src.clone(), destination.clone()));
                                 report.completed.push((pair.src.clone(), destination));
                             }
                             Ok(Ok(None)) => {}
