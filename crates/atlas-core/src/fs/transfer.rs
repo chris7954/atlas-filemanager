@@ -1145,6 +1145,10 @@ pub async fn execute(
 
     if let EmptiedFolders::Restore(folders) = &folders {
         for folder in folders {
+            if ctx.cancelled() {
+                report.cancelled = true;
+                break;
+            }
             if let Err(e) = tokio::fs::create_dir_all(ext_path(folder)).await {
                 ctx.errors.push(op_error(folder, &e));
             }
@@ -1248,6 +1252,10 @@ pub async fn execute(
 
     if let EmptiedFolders::Remove(folders) = &folders {
         for folder in folders {
+            if ctx.cancelled() {
+                report.cancelled = true;
+                break;
+            }
             // Fails for a folder that holds something, and that one should stay.
             let _ = tokio::fs::remove_dir(ext_path(folder)).await;
         }
@@ -1956,6 +1964,23 @@ mod tests {
         let (src, dst) = folders_to_merge(tmp.path());
         let report = run(merge(&src, &dst), TransferKind::Copy, not_cancelled()).await;
         assert!(report.emptied.is_empty(), "{:?}", report.emptied);
+    }
+
+    #[tokio::test]
+    async fn cancelling_leaves_the_emptied_folders_as_they_are() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (here, gone) = (tmp.path().join("here"), tmp.path().join("gone"));
+        fs::create_dir(&here).unwrap();
+        for step in [
+            EmptiedFolders::Remove(vec![here.clone()]),
+            EmptiedFolders::Restore(vec![gone.clone()]),
+        ] {
+            let cancel = Arc::new(AtomicBool::new(true));
+            let report = run_with(step, Vec::new(), TransferKind::Move, cancel).await;
+            assert!(report.cancelled);
+        }
+        assert!(here.is_dir());
+        assert!(!gone.exists());
     }
 
     #[tokio::test]
