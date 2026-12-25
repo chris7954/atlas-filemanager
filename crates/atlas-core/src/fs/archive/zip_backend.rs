@@ -16,9 +16,9 @@ pub struct ZipProvider {
     path: PathBuf,
     /// `inner_dir` (with trailing '/') → direct children entries
     index: HashMap<String, Vec<FileEntry>>,
-    /// Listed inner path of each file → its position in the archive. The stored
-    /// name can differ from the listed one, so files are not looked up by name.
-    positions: HashMap<String, usize>,
+    /// Listed inner path of each file → the name the zip crate knows it by, which
+    /// can differ. A path as the key keeps `a/b` and `a\b` apart outside Windows.
+    stored_names: HashMap<PathBuf, String>,
 }
 
 /// Name of a zip entry. Archives without the UTF-8 flag do not say how their
@@ -66,17 +66,12 @@ fn enclosed_path(name: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn position_key(inner: &Path) -> String {
-    inner.to_string_lossy().replace('\\', "/")
-}
-
 impl ZipProvider {
     pub fn new(path: &Path) -> anyhow::Result<Self> {
         let file = std::fs::File::open(path)?;
         let mut zip = zip::ZipArchive::new(file)?;
         let mut index: HashMap<String, Vec<FileEntry>> = HashMap::new();
-
-        let mut positions = HashMap::new();
+        let mut stored_names = HashMap::new();
 
         // Seed the root so `list("")` works even for empty archives.
         index.entry(String::new()).or_default();
@@ -111,7 +106,7 @@ impl ZipProvider {
             }
 
             if !is_dir {
-                positions.insert(position_key(&inner), i);
+                stored_names.insert(inner.clone(), entry.name().to_owned());
             }
             let parent_key = inner.parent().map(path_to_dir_key).unwrap_or_default();
             build_synthetic_ancestors(path, &inner, &mut index);
@@ -123,16 +118,15 @@ impl ZipProvider {
         Ok(Self {
             path: path.to_path_buf(),
             index,
-            positions,
+            stored_names,
         })
     }
 
-    fn position(&self, inner_path: &Path) -> anyhow::Result<usize> {
-        let key = position_key(inner_path);
-        self.positions
-            .get(&key)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("entry not found: {key}"))
+    fn stored_name(&self, inner_path: &Path) -> anyhow::Result<&str> {
+        self.stored_names
+            .get(inner_path)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("entry not found: {}", inner_path.display()))
     }
 }
 
@@ -143,20 +137,20 @@ impl ArchiveProvider for ZipProvider {
     }
 
     fn read_bytes(&self, inner_path: &Path) -> anyhow::Result<Box<dyn Read + Send>> {
-        let position = self.position(inner_path)?;
+        let name = self.stored_name(inner_path)?;
         let file = std::fs::File::open(&self.path)?;
         let mut zip = zip::ZipArchive::new(file)?;
-        let mut entry = zip.by_index(position)?;
+        let mut entry = zip.by_name(name)?;
         let mut buf = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut buf)?;
         Ok(Box::new(Cursor::new(buf)))
     }
 
     fn extract_to(&self, inner_path: &Path, dest: &Path) -> anyhow::Result<()> {
-        let position = self.position(inner_path)?;
+        let name = self.stored_name(inner_path)?;
         let file = std::fs::File::open(&self.path)?;
         let mut zip = zip::ZipArchive::new(file)?;
-        let mut entry = zip.by_index(position)?;
+        let mut entry = zip.by_name(name)?;
         ensure_parent_dir(dest)?;
         let mut out = std::fs::File::create(dest)?;
         std::io::copy(&mut entry, &mut out)?;
@@ -325,6 +319,24 @@ mod tests {
         let prov = ZipProvider::new(tmp.path()).unwrap();
         let files = prov.list(Path::new("")).unwrap();
         assert_eq!(read_string(&prov, &files[0].path()), "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_that_differ_only_in_the_kind_of_slash_keep_their_own_content() {
+        let tmp = make_raw_named_zip(&[(b"a/b.txt", "slash"), (b"a\\b.txt", "backslash")]);
+        let prov = ZipProvider::new(tmp.path()).unwrap();
+        assert_eq!(read_string(&prov, Path::new("a/b.txt")), "slash");
+        assert_eq!(read_string(&prov, Path::new("a\\b.txt")), "backslash");
+    }
+
+    #[test]
+    fn a_replaced_archive_still_returns_the_requested_file() {
+        let (a, b) = (("a.txt", Some("first")), ("b.txt", Some("second")));
+        let tmp = make_test_zip(&[a, b]);
+        let prov = ZipProvider::new(tmp.path()).unwrap();
+        std::fs::copy(make_test_zip(&[b, a]).path(), tmp.path()).unwrap();
+        assert_eq!(read_string(&prov, Path::new("a.txt")), "first");
     }
 
     #[cfg(windows)]
