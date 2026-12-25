@@ -17,29 +17,65 @@ enum Change {
     Rescan,
 }
 
+impl Change {
+    fn involves(&self, path: &Path) -> bool {
+        match self {
+            Self::Upsert(changed) | Self::Remove(changed) => changed == path,
+            Self::Rename(from, to) => from == path || to == path,
+            Self::Rescan => true,
+        }
+    }
+}
+
 fn coalesce_rename_chains(events: Vec<Change>) -> Vec<Change> {
-    let renamed: std::collections::HashSet<_> = events
+    let last_rename: std::collections::HashMap<_, _> = events
         .iter()
-        .filter_map(|event| match event {
-            Change::Rename(from, _) => Some(from.clone()),
+        .enumerate()
+        .filter_map(|(index, event)| match event {
+            Change::Rename(from, _) => Some((from.clone(), index)),
             _ => None,
         })
         .collect();
-    let mut result = Vec::new();
-    for event in events {
+    let mut result: Vec<Change> = Vec::new();
+    for (index, event) in events.into_iter().enumerate() {
         match event {
             // An earlier write can no longer be statted at its old name; the
             // rename carries final metadata and retains the original identity.
-            Change::Upsert(path) if renamed.contains(&path) => {},
+            // A later one is a new file that took the name.
+            Change::Upsert(path) if last_rename.get(&path).is_some_and(|last| *last > index) => {}
             Change::Rename(from, to) => {
-                if let Some(Change::Rename(_, destination)) = result.iter_mut().rev().find(|previous| matches!(previous, Change::Rename(_, previous_to) if previous_to==&from)) {
-                    *destination = to;
-                } else { result.push(Change::Rename(from,to)); }
+                let earlier =
+                    result
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find_map(|(at, previous)| match previous {
+                            Change::Rename(first, middle) if *middle == from => {
+                                Some((at, first.clone()))
+                            }
+                            _ => None,
+                        });
+                // One rename can stand for both only where no change in between is
+                // about the name it would skip past.
+                match earlier {
+                    Some((at, first)) if !involved(&result[at + 1..], &to) => {
+                        result[at] = Change::Rename(first, to);
+                    }
+                    Some((at, first)) if !involved(&result[at + 1..], &first) => {
+                        result.remove(at);
+                        result.push(Change::Rename(first, to));
+                    }
+                    _ => result.push(Change::Rename(from, to)),
+                }
             }
             other => result.push(other),
         }
     }
     result
+}
+
+fn involved(changes: &[Change], path: &Path) -> bool {
+    changes.iter().any(|change| change.involves(path))
 }
 
 pub fn watch_path(path: &Path, tx: flume::Sender<BgResult>) -> anyhow::Result<WatcherHandle> {
@@ -245,6 +281,62 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0],Change::Rename(from,to) if from==&a && to==&c));
     }
+
+    /// The names left after applying `changes` in order to a folder with `names`.
+    fn names_after(names: &[&str], changes: &[Change]) -> Vec<PathBuf> {
+        let mut names: std::collections::BTreeSet<_> = names.iter().map(PathBuf::from).collect();
+        for change in changes {
+            match change {
+                Change::Upsert(path) => drop(names.insert(path.clone())),
+                Change::Remove(path) => drop(names.remove(path)),
+                Change::Rename(from, to) => {
+                    names.remove(from);
+                    names.insert(to.clone());
+                }
+                Change::Rescan => unreachable!(),
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    #[test]
+    fn a_name_used_again_in_the_same_batch_is_kept() {
+        let rename = |from: &str, to: &str| Change::Rename(from.into(), to.into());
+        let write = |path: &str| Change::Upsert(path.into());
+        let remove = |path: &str| Change::Remove(path.into());
+        // An editor keeps the old file as a backup and writes a new one.
+        let saved = coalesce_rename_chains(vec![rename("a", "a~"), write("a"), remove("a~")]);
+        assert_eq!(names_after(&["a"], &saved), [Path::new("a")]);
+        // Two files swap their names.
+        let swapped =
+            coalesce_rename_chains(vec![rename("a", "t"), rename("b", "a"), rename("t", "b")]);
+        assert_eq!(names_after(&["a", "b"], &swapped).len(), 2, "{swapped:?}");
+        // The target is removed between the two halves of a move.
+        let replaced =
+            coalesce_rename_chains(vec![rename("a", "t"), remove("b"), rename("t", "b")]);
+        assert_eq!(names_after(&["a", "b"], &replaced), [Path::new("b")]);
+        assert_eq!(
+            replaced.len(),
+            2,
+            "still one rename from a to b: {replaced:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_saved_with_a_backup_stays_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, b"old").unwrap();
+        let (tx, rx) = flume::unbounded();
+        let _watcher = watch_path(root.path(), tx).unwrap();
+        std::fs::rename(&file, root.path().join("notes.txt~")).unwrap();
+        std::fs::write(&file, b"new text").unwrap();
+        wait_for(
+            &rx,
+            |change| matches!(change, FsChange::Upsert(entry) if entry.path() == file && entry.size() == Some(8)),
+        );
+    }
+
     fn wait_for(rx: &flume::Receiver<BgResult>, predicate: impl Fn(&FsChange) -> bool) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
